@@ -181,13 +181,7 @@ impl Tooltips {
             for (index, reading) in readings.iter().enumerate() {
                 let right = left + strip::cell_extent(reading, dpi, vertical);
                 let name = &reading.name;
-                let level = strip::label(reading);
-                let state = if reading.charging && (reading.connected || reading.asleep) { tr("Charging") }
-                    else if reading.asleep { tr("asleep") }
-                    else if !reading.connected { tr("disconnected") }
-                    else { String::new() };
-                let mut text = format!("{name}\r\n{level}");
-                if !state.is_empty() { text.push_str(&format!(" · {state}")); }
+                let mut text = format!("{name}\r\n{}", reading.charge_text());
                 if !reading.via.is_empty() { text.push_str(&format!("\r\n{}", tr(&reading.via))); }
                 self.texts.push(wide(&text));
                 let tool = TTTOOLINFOW {
@@ -257,6 +251,17 @@ impl State {
         self.poll();
     }
 
+    fn apply_alpha_charge_state(&mut self) -> bool {
+        if self.demo { return false }
+        let Some(charging) = wireless_battery::drivers::hyperx_legacy::alpha_charge_state() else { return false };
+        let Some(reading) = self.readings.iter_mut().find(|r| r.hw == Some((0x03F0, 0x098D)) && r.connected && !r.asleep) else { return false };
+        if reading.charging == charging { return false }
+        reading.charging = charging;
+        reading.full = false;
+        history::record(reading, history::now_ms());
+        true
+    }
+
     fn receive(&mut self) -> bool {
         match self.pending.as_ref().map(Receiver::try_recv) {
             Some(Ok(incoming)) => {
@@ -290,6 +295,7 @@ impl State {
                     (!reading.connected || reading.asleep, kind, reading.name.to_lowercase())
                 });
                 self.readings = observed;
+                self.apply_alpha_charge_state();
                 crate::remembered::save(&self.readings);
                 if !self.demo {
                     history::record_all(&self.readings.iter().filter(|r| r.connected && !r.asleep).cloned().collect::<Vec<_>>());
@@ -472,6 +478,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                     let mut state = state.borrow_mut();
                     let state = state.as_mut().unwrap();
                     let changed = state.receive();
+                    let changed = state.apply_alpha_charge_state() || changed;
                     if Instant::now() >= state.next { state.poll(); }
                     if Instant::now() >= state.next_update { state.check_updates(false); }
                     let warning = if changed { state.low_battery_notice() } else { String::new() };
