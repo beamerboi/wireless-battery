@@ -9,7 +9,7 @@ name: Build Windows installer
 
 on:
   push:
-    branches: [main]
+    branches: [main, build/charging-indicator]
   workflow_dispatch:
 
 permissions:
