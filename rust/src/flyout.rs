@@ -596,7 +596,8 @@ fn point_in_header(point: POINT) -> bool {
 fn is_low(reading: &DeviceStatus, threshold: i32) -> bool {
     reading.connected
         && !reading.asleep
-        && !reading.charging
+        && !reading.is_charging()
+        && !reading.is_full()
         && reading.percent >= 0
         && reading.percent <= threshold.max(25)
 }
@@ -604,7 +605,7 @@ fn is_low(reading: &DeviceStatus, threshold: i32) -> bool {
 fn percent_color(reading: &DeviceStatus, low: bool) -> [u8; 3] {
     if reading.asleep || !reading.connected {
         [155, 155, 155]
-    } else if reading.charging {
+    } else if reading.is_charging() || reading.is_full() {
         CHARGING_RGB
     } else if low {
         CORAL
@@ -633,17 +634,20 @@ fn battery_tier_color(percent: i32) -> [u8; 3] {
 }
 
 fn status_line(reading: &DeviceStatus, low: bool) -> String {
+    if reading.is_full() {
+        return reading.charge_text();
+    }
+    if reading.is_charging() {
+        return if reading.percent >= 0 || !reading.level_text.is_empty() { reading.charge_text() } else { tr("Charging") };
+    }
     let hist = history::load(&reading.key);
     let eta = estimate::time_left_label(
         &hist,
         reading.percent,
-        reading.charging || reading.full,
+        false,
         reading.connected,
         reading.asleep,
     );
-    if reading.charging || reading.full {
-        return eta; // "Charging"
-    }
     if !reading.connected && !reading.asleep {
         return eta; // "disconnected"
     }
@@ -1229,7 +1233,7 @@ fn draw_device(
 
         let icon_color = if low {
             colorref(CORAL)
-        } else if reading.charging {
+        } else if reading.is_charging() || reading.is_full() {
             colorref(CHARGING_RGB)
         } else if reading.asleep || !reading.connected {
             COLORREF(theme().icon_muted)
@@ -1288,7 +1292,7 @@ fn draw_device(
         let batt_icon = battery_tier_icon(reading.percent);
         let batt_color = colorref(percent_color(reading, low));
         icons::draw(hdc, batt_icon, batt_x, batt_y, batt, batt_color);
-        if reading.charging && reading.percent >= 0 {
+        if reading.is_charging() || reading.is_full() {
             let bolt = (batt * 10 / 23).max(s(10));
             icons::draw(
                 hdc,
@@ -1299,13 +1303,7 @@ fn draw_device(
                 COLORREF(theme().text),
             );
         }
-        let tip_label = if reading.percent >= 0 {
-            format!("{}%", reading.percent)
-        } else if !reading.level_text.is_empty() {
-            reading.level_text.clone()
-        } else {
-            "–".into()
-        };
+        let tip_label = reading.charge_text();
         let batt_rect = RECT {
             left: batt_x - s(2),
             top: y,
