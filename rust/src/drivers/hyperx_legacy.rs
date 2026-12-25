@@ -30,6 +30,9 @@
 //!
 //! Read-only: only these queries are sent. A dongle whose headset does not answer is shown off.
 #![allow(clippy::doc_overindented_list_items)]
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
 use crate::device::{DeviceKind, DeviceStatus, PollContext};
 use crate::hid::{HidColl, HidDev};
 use crate::util::{Deadline, hex4, interpolate, sleep_ms};
@@ -183,6 +186,62 @@ fn stinger(c: &HidColl, ps: bool) -> Option<Reading> {
 const ALPHA_LINK: u8 = 0x03;
 const ALPHA_LEVEL: u8 = 0x0B;
 const ALPHA_CHARGING: u8 = 0x0C;
+const ALPHA_CHARGE_EVENT: u8 = 0x26;
+const ALPHA_LINK_EVENT: u8 = 0x24;
+
+type AlphaCharge = Arc<Mutex<Option<(Instant, bool)>>>;
+
+struct AlphaListener {
+    path: String,
+    charge: AlphaCharge,
+}
+
+static ALPHA_LISTENER: Mutex<Option<AlphaListener>> = Mutex::new(None);
+
+fn alpha_event(r: &[u8]) -> Option<bool> {
+    match r {
+        [0x21, 0xBB, ALPHA_CHARGE_EVENT, value @ 0..=1, ..] => Some(*value == 1),
+        [0x21, 0xBB, ALPHA_LINK_EVENT, 1, ..] => Some(false),
+        _ => None,
+    }
+}
+
+fn update_alpha_charge(charge: &AlphaCharge, at: Instant, value: bool) -> bool {
+    let mut latest = charge.lock().unwrap_or_else(|e| e.into_inner());
+    if latest.is_none_or(|(previous, _)| at >= previous) {
+        *latest = Some((at, value));
+    }
+    latest.map(|(_, value)| value).unwrap_or(value)
+}
+
+fn alpha_listener(c: &HidColl) -> Option<AlphaCharge> {
+    let mut active = ALPHA_LISTENER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(listener) = active.as_ref().filter(|l| l.path == c.path) {
+        return Some(listener.charge.clone());
+    }
+    let d = HidDev::open_read_only(c)?;
+    let charge: AlphaCharge = Arc::new(Mutex::new(None));
+    let shared = charge.clone();
+    std::thread::Builder::new().name("hyperx-alpha-events".into()).spawn(move || {
+        while let Some(report) = d.read(u32::MAX) {
+            if let Some(value) = alpha_event(&report) {
+                update_alpha_charge(&shared, Instant::now(), value);
+            }
+        }
+        let mut active = ALPHA_LISTENER.lock().unwrap_or_else(|e| e.into_inner());
+        if active.as_ref().is_some_and(|l| Arc::ptr_eq(&l.charge, &shared)) {
+            *active = None;
+        }
+    }).ok()?;
+    *active = Some(AlphaListener { path: c.path.clone(), charge: charge.clone() });
+    Some(charge)
+}
+
+pub fn alpha_charge_state() -> Option<bool> {
+    let charge = ALPHA_LISTENER.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.charge.clone();
+    let latest = *charge.lock().unwrap_or_else(|e| e.into_inner());
+    latest.map(|(_, value)| value)
+}
 
 pub fn alpha_request(cmd: u8) -> [u8; 3] {
     [0x21, 0xBB, cmd]
@@ -209,11 +268,22 @@ fn alpha_query(d: &HidDev, cmd: u8) -> Option<u8> {
 
 fn alpha(c: &HidColl) -> Option<Reading> {
     let d = HidDev::open(c)?;
+    let listener = alpha_listener(c);
+    let at = Instant::now();
     if alpha_query(&d, ALPHA_LINK)? == 0x01 {
-        return Some(Reading::default()); // headset not connected
+        if let Some(charge) = &listener {
+            update_alpha_charge(charge, at, false);
+        }
+        return Some(Reading::default());
     }
     let mut out = Reading { on: true, ..Default::default() };
-    out.charging = alpha_query(&d, ALPHA_CHARGING) == Some(0x01);
+    let at = Instant::now();
+    let charging = alpha_query(&d, ALPHA_CHARGING).filter(|v| *v <= 1).map(|v| v == 1);
+    out.charging = match (&listener, charging) {
+        (Some(charge), Some(value)) => update_alpha_charge(charge, at, value),
+        (Some(charge), None) => charge.lock().unwrap_or_else(|e| e.into_inner()).map(|(_, value)| value).unwrap_or(false),
+        (None, value) => value.unwrap_or(false),
+    };
     out.percent = alpha_query(&d, ALPHA_LEVEL).filter(|l| *l <= 100).map(|l| l as i32);
     Some(out)
 }
@@ -354,6 +424,28 @@ mod tests {
         assert!(cloud2_parse(&r, CLOUD2_LEVEL).is_some());
         assert!(cloud2_parse(&r, CLOUD2_CHARGING).is_none());
         assert!(cloud2_parse(&pad(&[0x21, 0xFF, 0x05], 20), CLOUD2_LEVEL).is_none());
+    }
+
+    #[test]
+    fn alpha_charging_events() {
+        assert_eq!(alpha_event(&[0x21, 0xBB, 0x26, 1]), Some(true));
+        assert_eq!(alpha_event(&[0x21, 0xBB, 0x26, 0]), Some(false));
+        assert_eq!(alpha_event(&[0x21, 0xBB, 0x24, 1]), Some(false));
+        assert_eq!(alpha_event(&[0x21, 0xBB, 0x24, 2]), None);
+        assert_eq!(alpha_event(&[0x21, 0xBB, 0x0C, 1]), None);
+        assert_eq!(alpha_event(&[0x21, 0xAA, 0x26, 1]), None);
+        assert_eq!(alpha_event(&[0x21, 0xBB, 0x26, 2]), None);
+        assert_eq!(alpha_event(&[0x21, 0xBB, 0x26]), None);
+    }
+
+    #[test]
+    fn alpha_event_wins_over_older_poll() {
+        let charge = Arc::new(Mutex::new(None));
+        let before = Instant::now();
+        let event = before + std::time::Duration::from_millis(1);
+        assert!(update_alpha_charge(&charge, event, true));
+        assert!(update_alpha_charge(&charge, before, false));
+        assert!(!update_alpha_charge(&charge, event + std::time::Duration::from_millis(1), false));
     }
 
     #[test]
