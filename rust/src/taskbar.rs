@@ -181,13 +181,7 @@ impl Tooltips {
             for (index, reading) in readings.iter().enumerate() {
                 let right = left + strip::cell_extent(reading, dpi, vertical);
                 let name = &reading.name;
-                let level = strip::label(reading);
-                let state = if reading.charging && (reading.connected || reading.asleep) { tr("Charging") }
-                    else if reading.asleep { tr("asleep") }
-                    else if !reading.connected { tr("disconnected") }
-                    else { String::new() };
-                let mut text = format!("{name}\r\n{level}");
-                if !state.is_empty() { text.push_str(&format!(" · {state}")); }
+                let mut text = format!("{name}\r\n{}", reading.charge_text());
                 if !reading.via.is_empty() { text.push_str(&format!("\r\n{}", tr(&reading.via))); }
                 self.texts.push(wide(&text));
                 let tool = TTTOOLINFOW {
