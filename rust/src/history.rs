@@ -55,7 +55,7 @@ pub fn now_ms() -> u64 {
 pub fn push_point(existing: &[Point], capacity: i32, charging: bool, now: u64) -> Vec<Point> {
     let mut hist = existing.to_vec();
     let last = hist.last();
-    if last.is_none_or(|last| last.c != capacity || now.saturating_sub(last.t) >= HISTORY_MIN_GAP_MS) {
+    if last.is_none_or(|last| last.c != capacity || last.ch != charging || now.saturating_sub(last.t) >= HISTORY_MIN_GAP_MS) {
         hist.push(Point { t: now, c: capacity, ch: charging });
     }
     let cutoff = now.saturating_sub(HISTORY_MAX_AGE_MS);
@@ -151,6 +151,14 @@ pub fn sparkline_tip(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_charging_change_without_capacity_change() {
+        let points = push_point(&[], 74, false, 1_000);
+        let points = push_point(&points, 74, true, 2_000);
+        let points = push_point(&points, 74, false, 3_000);
+        assert_eq!(points.iter().map(|p| p.ch).collect::<Vec<_>>(), vec![false, true, false]);
+    }
 
     #[test]
     fn records_change_and_heartbeat_then_prunes() {
