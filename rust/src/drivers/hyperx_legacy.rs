@@ -268,9 +268,10 @@ fn alpha_query(d: &HidDev, cmd: u8) -> Option<u8> {
 
 fn alpha(c: &HidColl) -> Option<Reading> {
     let d = HidDev::open(c)?;
-    let listener = alpha_listener(c);
     let at = Instant::now();
-    if alpha_query(&d, ALPHA_LINK)? == 0x01 {
+    let link = alpha_query(&d, ALPHA_LINK)?;
+    let listener = alpha_listener(c);
+    if link == 0x01 {
         if let Some(charge) = &listener {
             update_alpha_charge(charge, at, false);
         }
