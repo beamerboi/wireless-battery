@@ -27,13 +27,13 @@ pub fn label(reading: &DeviceStatus) -> String {
     if reading.percent >= 0 {
         format!("{}%", reading.percent)
     } else {
-        reading.level_text.clone()
+        if reading.level_text.is_empty() && (reading.is_charging() || reading.is_full()) { "?".into() } else { reading.level_text.clone() }
     }
 }
 
 pub fn cell_width(reading: &DeviceStatus, dpi: i32) -> i32 {
     let extra = if reading.percent == 100 { 6 } else if reading.percent < 0 { 26 } else { 0 };
-    scaled(66 + if reading.charging { 10 } else { 0 } + extra, dpi)
+    scaled(66 + if reading.is_charging() || reading.is_full() { 10 } else { 0 } + extra, dpi)
 }
 
 /// Row height of one device on a vertical (left/right) taskbar: glyph on top, level below.
@@ -61,7 +61,7 @@ pub fn color(reading: &DeviceStatus) -> [u8; 3] {
 pub fn color_for(reading: &DeviceStatus, dark_glyphs: bool) -> [u8; 3] {
     if reading.asleep || !reading.connected {
         if dark_glyphs { [110, 110, 110] } else { [155, 155, 155] }
-    } else if reading.charging {
+    } else if reading.is_charging() || reading.is_full() {
         [111, 224, 140]
     } else if (0..=25).contains(&reading.percent) {
         [255, 112, 112]
@@ -315,10 +315,10 @@ unsafe fn draw_device_vertical(hdc: HDC, icon: HFONT, text: HFONT, reading: &Dev
         let mut glyph = [0; 2];
         let glyph = reading.kind.glyph().encode_utf16(&mut glyph);
         // Glyph (plus bolt when charging) centred on the first line.
-        let group = if reading.charging { s(16) + s(3) + s(7) } else { s(16) };
+        let group = if reading.is_charging() || reading.is_full() { s(16) + s(3) + s(7) } else { s(16) };
         let glyph_x = (width - group) / 2;
         let _ = TextOutW(hdc, glyph_x, top + s(4), glyph);
-        if reading.charging {
+        if reading.is_charging() || reading.is_full() {
             let bolt_x = glyph_x + s(19);
             let bolt_y = top + s(7);
             let points = [(3, 0), (0, 5), (3, 5), (1, 10), (7, 4), (4, 4), (6, 0)]
@@ -344,7 +344,7 @@ unsafe fn draw_device(hdc: HDC, icon: HFONT, text: HFONT, reading: &DeviceStatus
         let mut glyph = [0; 2];
         let glyph = reading.kind.glyph().encode_utf16(&mut glyph);
         let _ = TextOutW(hdc, left + s(3), (height - s(16)) / 2 + offset, glyph);
-        if reading.charging {
+        if reading.is_charging() || reading.is_full() {
             let bolt_x = left + s(23);
             let bolt_y = (height - s(10)) / 2 + offset;
             let points = [(3, 0), (0, 5), (3, 5), (1, 10), (7, 4), (4, 4), (6, 0)]
@@ -357,7 +357,7 @@ unsafe fn draw_device(hdc: HDC, icon: HFONT, text: HFONT, reading: &DeviceStatus
         }
         let _ = SelectObject(hdc, text.into());
         let value: Vec<u16> = label(reading).encode_utf16().collect();
-        let label_x = if reading.charging { 33 } else { 23 };
+        let label_x = if reading.is_charging() || reading.is_full() { 33 } else { 23 };
         let _ = TextOutW(hdc, left + s(label_x), (height - s(14)) / 2 + offset, &value);
     }
 }
@@ -490,6 +490,23 @@ mod tests {
         assert_eq!(color(&reading), [111, 224, 140]);
         assert_eq!(cell_width(&reading, 96), width + 10);
         assert_eq!(premultiplied(0, color(&reading)), 0x0100_0000);
+    }
+
+    #[test]
+    fn headset_shows_power_without_a_percentage_and_when_full() {
+        let mut reading = DeviceStatus { kind: crate::device::DeviceKind::Headset, percent: -1, ..Default::default() };
+        let width = cell_width(&reading, 96);
+        reading.charging = true;
+        assert_eq!(label(&reading), "?");
+        assert_eq!(color(&reading), [111, 224, 140]);
+        assert_eq!(cell_width(&reading, 96), width + 10);
+        reading.charging = false;
+        reading.full = true;
+        reading.percent = 100;
+        let width = cell_width(&reading, 96);
+        assert_eq!(color(&reading), [111, 224, 140]);
+        reading.full = false;
+        assert_eq!(cell_width(&reading, 96), width - 10);
     }
 
     #[test]
